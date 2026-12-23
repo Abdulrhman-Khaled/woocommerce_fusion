@@ -3,11 +3,19 @@
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List
 
 import frappe
 
+from woocommerce_fusion.tasks.forward_sync import (
+	ForwardSyncError,
+	ForwardSyncNoop,
+	_safe_log,
+	ensure_current_order,
+	forward_job_context,
+	order_lock,
+)
 from woocommerce_fusion.tasks.utils import APIWithRequestLogging
 from woocommerce_fusion.woocommerce.woocommerce_api import (
 	WooCommerceAPI,
@@ -99,9 +107,13 @@ class WooCommerceOrder(WooCommerceResource):
 		return WooCommerceOrder.get_count_of_records(args)
 
 	def before_db_update(self, order: Dict):
-		# Drop all fields except for 'status', 'shipment_trackings' and 'line_items'
+		# Routine synchronization never carries an ERPNext-derived status back to
+		# WooCommerce. A status requires an explicitly marked business event.
+		allowed_fields = {"shipment_trackings", "line_items"}
+		if self.flags.get("forward_status_event"):
+			allowed_fields.add("status")
 		keys_to_pop = [
-			key for key in order.keys() if key not in ("status", "shipment_trackings", "line_items")
+			key for key in order.keys() if key not in allowed_fields
 		]
 		for key in keys_to_pop:
 			order.pop(key)
@@ -123,9 +135,24 @@ class WooCommerceOrder(WooCommerceResource):
 			if self.current_wc_api.wc_plugin_advanced_shipment_tracking:
 				wc_server_domain, order_id = get_domain_and_id_from_woocommerce_record_name(self.name)
 				try:
-					order["shipment_trackings"] = self.current_wc_api.api.get(
+					response = self.current_wc_api.api.get(
 						f"orders/{order_id}/shipment-trackings"
-					).json()
+					)
+					if response.status_code == 404:
+						_safe_log("SHIPMENT_TRACKING_NOT_FOUND", server=wc_server_domain, order_id=order_id)
+						return order
+					if response.status_code != 200:
+						_safe_log(
+							f"SHIPMENT_TRACKING_HTTP_{response.status_code}",
+							server=wc_server_domain,
+							order_id=order_id,
+						)
+						return order
+					tracking_values = response.json()
+					if not isinstance(tracking_values, list):
+						_safe_log("SHIPMENT_TRACKING_RESPONSE_INVALID", server=wc_server_domain, order_id=order_id)
+						return order
+					order["shipment_trackings"] = tracking_values
 
 					# Attempt to fix broken date in date_shipped field from /shipment-trackings endpoint
 					if "meta_data" in order:
@@ -148,13 +175,15 @@ class WooCommerceOrder(WooCommerceResource):
 									None,
 								)
 								if shipment_tracking_meta_data:
-									date_shipped = datetime.fromtimestamp(int(shipment_tracking_meta_data["date_shipped"]))
+									date_shipped = datetime.fromtimestamp(
+										int(shipment_tracking_meta_data["date_shipped"]), tz=timezone.utc
+									)
 									shipment_tracking["date_shipped"] = date_shipped.strftime("%Y-%m-%d")
 
 					order["shipment_trackings"] = json.dumps(order["shipment_trackings"])
 
-				except Exception as err:
-					log_and_raise_error(err)
+				except Exception:
+					_safe_log("SHIPMENT_TRACKING_READ_FAILED", server=wc_server_domain, order_id=order_id)
 
 		return order
 
@@ -195,10 +224,28 @@ class WooCommerceOrder(WooCommerceResource):
 
 				# Make the API Call
 				try:
-					response = self.current_wc_api.api.post(
-						f"orders/{order_id}/shipment-trackings/", data=tracking_info
-					)
-				except Exception as err:
-					log_and_raise_error(err, error_text="update_shipment_tracking failed")
+					with forward_job_context(), order_lock(wc_server_domain, order_id):
+						ensure_current_order(
+							self.current_wc_api.api,
+							wc_server_domain,
+							order_id,
+							snapshot={
+								"date_created_gmt": self.date_created_gmt,
+								"date_modified_gmt": self.date_modified_gmt,
+							},
+						)
+						response = self.current_wc_api.api.post(
+							f"orders/{order_id}/shipment-trackings/", data=tracking_info
+						)
+				except (ForwardSyncNoop, ForwardSyncError) as err:
+					_safe_log(err.reason, server=wc_server_domain, order_id=order_id)
+					return
+				except Exception:
+					_safe_log("SHIPMENT_TRACKING_WRITE_FAILED", server=wc_server_domain, order_id=order_id)
+					return
 				if response.status_code != 201:
-					log_and_raise_error(error_text="update_shipment_tracking failed", response=response)
+					_safe_log(
+						f"SHIPMENT_TRACKING_WRITE_HTTP_{response.status_code}",
+						server=wc_server_domain,
+						order_id=order_id,
+					)

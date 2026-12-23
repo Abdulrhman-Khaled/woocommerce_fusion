@@ -1,16 +1,41 @@
 import json
-from datetime import datetime
-from typing import Dict, Optional, Tuple, Union
+import hashlib
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional, Tuple, Union
 
 import frappe
 from erpnext.selling.doctype.sales_order.sales_order import SalesOrder
 from erpnext.selling.doctype.sales_order_item.sales_order_item import SalesOrderItem
+from erpnext.stock.get_item_details import get_conversion_factor
 from frappe import _
-from frappe.utils import get_datetime
+from frappe.utils import get_datetime, now_datetime
 from frappe.utils.data import cstr, now
+from frappe.utils.background_jobs import is_job_enqueued
 from jsonpath_ng.ext import parse
 
 from woocommerce_fusion.exceptions import SyncDisabledError, WooCommerceOrderNotFoundError
+from woocommerce_fusion.tasks.forward_sync import (
+	EVENT_DOCTYPE,
+	CONTROL_STATE_ACTIVE,
+	MAX_EVENT_ATTEMPTS,
+	MAX_FORWARD_ORDERS_PER_CYCLE,
+	RETRY_DELAYS_SECONDS,
+	ForwardSyncError,
+	ForwardSyncBlocked,
+	ForwardSyncNoop,
+	ForwardSyncRemoteError,
+	_safe_log,
+	event_for_cycle,
+	format_woocommerce_gmt_query,
+	forward_job_context,
+	format_utc,
+	guard_job_order,
+	mark_cycle_event,
+	normalize_utc,
+	order_lock,
+	read_control,
+	verified_utc_now,
+)
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
 from woocommerce_fusion.tasks.sync_items import run_item_sync
 from woocommerce_fusion.woocommerce.doctype.woocommerce_order.woocommerce_order import (
@@ -29,7 +54,23 @@ def run_sales_order_sync_from_hook(doc, method):
 		and not doc.flags.get("created_by_sync", None)
 		and doc.woocommerce_server
 	):
-		frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=doc.name)
+		forward_enqueued_at_utc = None
+		try:
+			control = read_control(require_active=False)
+			if control.get("forward_sync_state") == CONTROL_STATE_ACTIVE:
+				forward_enqueued_at_utc = format_utc(verified_utc_now())
+		except ForwardSyncError as err:
+			_safe_log(err.reason)
+			return
+
+		job_id = f"woocommerce-forward-sales-order:{doc.name}:{doc.modified}"
+		frappe.enqueue(
+			run_sales_order_sync,
+			queue="long",
+			sales_order_name=doc.name,
+			forward_enqueued_at_utc=forward_enqueued_at_utc,
+			job_id=job_id,
+		)
 
 
 @frappe.whitelist()
@@ -39,10 +80,26 @@ def run_sales_order_sync(
 	woocommerce_order_name: Optional[str] = None,
 	woocommerce_order: Optional[WooCommerceOrder] = None,
 	enqueue=False,
+	forward_event_key: Optional[str] = None,
+	forward_cycle_id: Optional[str] = None,
+	forward_job_id: Optional[str] = None,
+	forward_snapshot_created_gmt: Optional[str] = None,
+	forward_snapshot_modified_gmt: Optional[str] = None,
+	forward_enqueued_at_utc: Optional[str] = None,
 ):
 	"""
 	Helper funtion that prepares arguments for order sync
 	"""
+	# Forward events must never instantiate the virtual WooCommerce Order first:
+	# that legacy path performs an extra core GET plus a shipment-tracking GET.
+	# The durable worker below validates metadata, records its attempt, and uses
+	# exactly one current-order GET.
+	if forward_event_key:
+		return process_forward_event(
+			forward_event_key,
+			forward_job_id=forward_job_id,
+		)
+
 	# Validate inputs, at least one of the parameters should be provided
 	if not any([sales_order_name, sales_order, woocommerce_order_name, woocommerce_order]):
 		raise ValueError(
@@ -60,9 +117,22 @@ def run_sales_order_sync(
 		# Trigger sync
 		sync = SynchroniseSalesOrder(woocommerce_order=woocommerce_order)
 		if enqueue:
-			frappe.enqueue(sync.run)
+				frappe.enqueue(
+					run_sales_order_sync,
+					queue="long",
+					woocommerce_order_name=woocommerce_order.name,
+					forward_enqueued_at_utc=forward_enqueued_at_utc,
+					job_id=forward_job_id or f"woocommerce-forward-order:{woocommerce_order.name}",
+			)
 		else:
-			sync.run()
+				sync.run(
+					forward_event_key=forward_event_key,
+					forward_cycle_id=forward_cycle_id,
+					forward_job_id=forward_job_id,
+					forward_snapshot_created_gmt=forward_snapshot_created_gmt,
+					forward_snapshot_modified_gmt=forward_snapshot_modified_gmt,
+					forward_enqueued_at_utc=forward_enqueued_at_utc,
+				)
 
 	elif sales_order_name or sales_order:
 		if not sales_order:
@@ -72,9 +142,22 @@ def run_sales_order_sync(
 		# Trigger sync for every linked server
 		sync = SynchroniseSalesOrder(sales_order=sales_order)
 		if enqueue:
-			frappe.enqueue(sync.run)
+				frappe.enqueue(
+					run_sales_order_sync,
+					queue="long",
+					sales_order_name=sales_order.name,
+					forward_enqueued_at_utc=forward_enqueued_at_utc,
+					job_id=forward_job_id or f"woocommerce-forward-sales-order:{sales_order.name}",
+			)
 		else:
-			sync.run()
+				sync.run(
+					forward_event_key=forward_event_key,
+					forward_cycle_id=forward_cycle_id,
+					forward_job_id=forward_job_id,
+					forward_snapshot_created_gmt=forward_snapshot_created_gmt,
+					forward_snapshot_modified_gmt=forward_snapshot_modified_gmt,
+					forward_enqueued_at_utc=forward_enqueued_at_utc,
+				)
 
 	return (
 		sync.sales_order if sync else None,
@@ -83,35 +166,443 @@ def run_sales_order_sync(
 
 
 def sync_woocommerce_orders_modified_since(date_time_from=None):
-	"""
-	Get list of WooCommerce orders modified since date_time_from
-	"""
-	wc_settings = frappe.get_doc("WooCommerce Integration Settings")
+	"""Compatibility entry point that never accepts a historical cursor."""
+	if date_time_from is not None:
+		raise ForwardSyncBlocked("HISTORICAL_CURSOR_FORBIDDEN")
+	return sync_woocommerce_orders_forward_only()
 
-	if not date_time_from:
-		date_time_from = wc_settings.wc_last_sync_date
 
-	# Validate
-	if not date_time_from:
-		error_text = _(
-			"'Last Items Syncronisation Date' field on 'WooCommerce Integration Settings' is missing"
-		)
-		frappe.log_error(
-			"WooCommerce Items Sync Task Error",
-			error_text,
-		)
-		raise ValueError(error_text)
+def _forward_order_api():
+	apis = WooCommerceOrder._init_api()
+	if len(apis) != 1:
+		raise ForwardSyncBlocked("FORWARD_SYNC_REQUIRES_ONE_ENABLED_SERVER")
+	return apis[0]
 
-	wc_orders = get_list_of_wc_orders(date_time_from=date_time_from)
-	wc_orders += get_list_of_wc_orders(date_time_from=date_time_from, status="trash")
-	for wc_order in wc_orders:
+
+def _fetch_forward_order_records(
+	api,
+	cutoff_utc: str,
+	cursor_modified_gmt: str,
+	cursor_order_id: int,
+	high_water_gmt: str,
+):
+	"""Fetch a bounded ordered window with a one-second dedupe overlap."""
+	cursor_dt = datetime.strptime(
+		normalize_utc(cursor_modified_gmt, "cursor_modified"), "%Y-%m-%dT%H:%M:%S.%fZ"
+	).replace(tzinfo=timezone.utc)
+	query_start = format_utc(cursor_dt - timedelta(seconds=1))
+	params = {
+		"per_page": 100,
+		"page": 1,
+		"after": format_woocommerce_gmt_query(cutoff_utc, "activation_cutoff"),
+		"modified_after": format_woocommerce_gmt_query(query_start, "cursor_overlap"),
+		"modified_before": format_woocommerce_gmt_query(high_water_gmt, "high_water"),
+		"dates_are_gmt": "true",
+		"orderby": "modified",
+		"order": "asc",
+		"status": "any",
+	}
+	try:
+		first_response = api.api.get("orders", params=params)
+	except Exception as err:
+		raise ForwardSyncRemoteError("FORWARD_ORDER_LIST_FAILED") from err
+	if first_response.status_code != 200:
+		raise ForwardSyncRemoteError(f"FORWARD_ORDER_LIST_HTTP_{first_response.status_code}")
+	try:
+		first_page = first_response.json()
+	except Exception as err:
+		raise ForwardSyncRemoteError("FORWARD_ORDER_LIST_JSON_INVALID") from err
+	if not isinstance(first_page, list):
+		raise ForwardSyncRemoteError("FORWARD_ORDER_LIST_SHAPE_INVALID")
+
+	try:
+		total_pages = int(first_response.headers.get("X-WP-TotalPages", 1))
+	except (TypeError, ValueError):
+		raise ForwardSyncRemoteError("FORWARD_ORDER_PAGE_COUNT_INVALID")
+	if total_pages > MAX_FORWARD_ORDERS_PER_CYCLE // 100:
+		raise ForwardSyncBlocked("FORWARD_CYCLE_LIMIT_REACHED")
+
+	raw_records = list(first_page)
+	for page in range(2, total_pages + 1):
+		params["page"] = page
 		try:
-			run_sales_order_sync(woocommerce_order=wc_order, enqueue=True)
-		# Skip orders with errors, as these exceptions will be logged
-		except Exception:
-			pass
+			response = api.api.get("orders", params=params)
+		except Exception as err:
+			raise ForwardSyncRemoteError("FORWARD_ORDER_PAGE_FAILED") from err
+		if response.status_code != 200:
+			raise ForwardSyncRemoteError(f"FORWARD_ORDER_PAGE_HTTP_{response.status_code}")
+		try:
+			page_records = response.json()
+		except Exception as err:
+			raise ForwardSyncRemoteError("FORWARD_ORDER_PAGE_JSON_INVALID") from err
+		if not isinstance(page_records, list):
+			raise ForwardSyncRemoteError("FORWARD_ORDER_PAGE_SHAPE_INVALID")
+		raw_records.extend(page_records)
+		if len(raw_records) > MAX_FORWARD_ORDERS_PER_CYCLE:
+			raise ForwardSyncBlocked("FORWARD_CYCLE_LIMIT_REACHED")
 
-	frappe.db.set_single_value("WooCommerce Settings", "wc_last_sync_date_items", now())
+	cutoff_key = normalize_utc(cutoff_utc, "activation_cutoff")
+	cursor_key = normalize_utc(cursor_modified_gmt, "cursor_modified")
+	cursor_tuple = (cursor_key, int(cursor_order_id or 0))
+	high_water_key = normalize_utc(high_water_gmt, "high_water")
+	seen = {}
+	for record in raw_records:
+		if not isinstance(record, dict) or not record.get("id"):
+			raise ForwardSyncBlocked("FORWARD_ORDER_METADATA_INVALID")
+		created_gmt = record.get("date_created_gmt")
+		modified_gmt = record.get("date_modified_gmt")
+		if not created_gmt or not modified_gmt:
+			raise ForwardSyncBlocked("FORWARD_ORDER_GMT_MISSING")
+		created_key = normalize_utc(created_gmt, "order_created")
+		modified_key = normalize_utc(modified_gmt, "order_modified")
+		if created_key <= cutoff_key:
+			# Historical records are read only for filtering and are never persisted.
+			continue
+		order_key = (modified_key, int(record["id"]))
+		if order_key <= cursor_tuple or order_key > (high_water_key, 2**63 - 1):
+			continue
+		seen[(int(record["id"]), modified_key)] = record
+
+	return sorted(seen.values(), key=lambda item: (normalize_utc(item["date_modified_gmt"], "order_modified"), int(item["id"])))
+
+
+def _forward_order_doc(record: Dict[str, Any], api) -> WooCommerceOrder:
+	record = dict(record)
+	WooCommerceOrder.pre_init_document(record, woocommerce_server_url=api.woocommerce_server_url)
+	return frappe.get_doc(record)
+
+
+def _forward_event(event_name: str) -> Optional[Dict[str, Any]]:
+	try:
+		return frappe.db.get_value(
+			EVENT_DOCTYPE,
+			event_name,
+			[
+				"name",
+				"cycle_id",
+				"state",
+				"attempts",
+				"job_id",
+				"server",
+				"order_id",
+				"order_created_gmt",
+				"snapshot_modified_gmt",
+				"modified",
+			],
+			as_dict=True,
+		)
+	except Exception as err:
+		raise ForwardSyncBlocked("EVENT_SCHEMA_UNAVAILABLE") from err
+
+
+def _event_is_current_release(event: Dict[str, Any], control: Dict[str, Any]) -> bool:
+	if not event or not str(event.get("name") or "").startswith("forward-"):
+		return False
+	if not event.get("server") or not event.get("order_id"):
+		return False
+	if not event.get("order_created_gmt") or not event.get("snapshot_modified_gmt"):
+		return False
+	try:
+		return normalize_utc(event["order_created_gmt"], "event_created") > normalize_utc(
+			control["forward_activation_cutoff_utc"], "activation_cutoff"
+		)
+	except ForwardSyncError:
+		return False
+
+
+def _existing_sales_orders(server: str, order_id: Any):
+	return frappe.get_all(
+		"Sales Order",
+		filters={"woocommerce_server": server, "woocommerce_id": str(int(order_id))},
+		fields=["name"],
+		limit_page_length=2,
+	)
+
+
+def _finish_forward_event(
+	event: Dict[str, Any], state: str, reason: Optional[str], attempts: int, job_id: str
+) -> None:
+	mark_cycle_event(
+		event["name"],
+		state,
+		reason=reason,
+		attempts=attempts,
+		job_id=job_id,
+		commit=True,
+	)
+
+
+def process_forward_event(
+	forward_event_key: str,
+	*,
+	expected_attempt: Optional[int] = None,
+	forward_job_id: Optional[str] = None,
+):
+	"""Create one Sales Order from one durable post-cutoff event.
+
+	All expected and unexpected failures are converted to sanitized event state,
+	so they cannot escape into Frappe's broken RQ failure callback.
+	"""
+	event: Optional[Dict[str, Any]] = None
+	attempts = 0
+	job_id = forward_job_id or ""
+	try:
+		control = read_control()
+		event = _forward_event(forward_event_key)
+		if not _event_is_current_release(event or {}, control):
+			_safe_log("LEGACY_OR_INVALID_EVENT_NOOP")
+			return
+		if event["state"] in {"acknowledged", "skipped", "blocked", "ambiguous"}:
+			return
+
+		attempts = int(event.get("attempts") or 0)
+		target_attempt = int(expected_attempt or (attempts + 1))
+		if target_attempt != attempts + 1 or target_attempt > MAX_EVENT_ATTEMPTS:
+			_safe_log("EVENT_ATTEMPT_SEQUENCE_REJECTED", server=event["server"], order_id=event["order_id"])
+			return
+
+		with order_lock(event["server"], event["order_id"]):
+			event = _forward_event(forward_event_key)
+			if not event or event["state"] in {"acknowledged", "skipped", "blocked", "ambiguous"}:
+				return
+			attempts = int(event.get("attempts") or 0)
+			if target_attempt != attempts + 1:
+				return
+
+			mark_cycle_event(
+				forward_event_key,
+				"started",
+				reason=None,
+				attempts=target_attempt,
+				job_id=job_id,
+				commit=True,
+			)
+			attempts = target_attempt
+
+			existing = _existing_sales_orders(event["server"], event["order_id"])
+			if len(existing) > 1:
+				raise ForwardSyncBlocked("DUPLICATE_SALES_ORDER_DETECTED")
+			if len(existing) == 1:
+				_finish_forward_event(event, "acknowledged", "SALES_ORDER_ALREADY_EXISTS", attempts, job_id)
+				return
+
+			api = _forward_order_api()
+			if api.woocommerce_server != event["server"]:
+				raise ForwardSyncBlocked("EVENT_SERVER_MISMATCH")
+			from woocommerce_fusion.tasks.forward_sync import ensure_current_order
+
+			current = ensure_current_order(
+				api.api,
+				event["server"],
+				event["order_id"],
+				snapshot={
+					"date_created_gmt": event["order_created_gmt"],
+					"date_modified_gmt": event["snapshot_modified_gmt"],
+				},
+			)
+			woocommerce_order = _forward_order_doc(current, api)
+			with forward_job_context():
+				guard_job_order(woocommerce_order)
+				sync = SynchroniseSalesOrder(woocommerce_order=woocommerce_order)
+				sync.get_erpnext_sales_order()
+				if not sync.sales_order:
+					sync.create_sales_order(woocommerce_order)
+
+			existing = _existing_sales_orders(event["server"], event["order_id"])
+			if len(existing) != 1:
+				raise ForwardSyncBlocked("SALES_ORDER_IDEMPOTENCY_CHECK_FAILED")
+			mark_cycle_event(
+				forward_event_key,
+				"acknowledged",
+				reason=None,
+				attempts=attempts,
+				job_id=job_id,
+				response_modified_gmt=current.get("date_modified_gmt"),
+				commit=True,
+			)
+	except ForwardSyncNoop as err:
+		frappe.db.rollback()
+		if event and str(event.get("name") or "").startswith("forward-"):
+			try:
+				_finish_forward_event(event, "skipped", err.reason, attempts, job_id)
+			except Exception:
+				_safe_log("EVENT_TERMINAL_WRITE_FAILED", server=event.get("server", ""), order_id=event.get("order_id", ""))
+		_safe_log(err.reason, server=(event or {}).get("server", ""), order_id=(event or {}).get("order_id", ""))
+	except ForwardSyncError as err:
+		frappe.db.rollback()
+		if err.reason == "CONTROL_NOT_ACTIVE":
+			_safe_log(err.reason)
+			return
+		if event and str(event.get("name") or "").startswith("forward-"):
+			state = "skipped" if err.reason in {
+				"STALE_ORDER_SNAPSHOT",
+				"ORDER_CREATION_VERSION_CHANGED",
+				"PRE_CUTOFF_NOOP",
+			} else ("blocked" if attempts >= MAX_EVENT_ATTEMPTS else "failed")
+			try:
+				_finish_forward_event(event, state, err.reason, attempts, job_id)
+			except Exception:
+				_safe_log("EVENT_TERMINAL_WRITE_FAILED", server=event.get("server", ""), order_id=event.get("order_id", ""))
+		_safe_log(err.reason, server=(event or {}).get("server", ""), order_id=(event or {}).get("order_id", ""))
+	except Exception as err:
+		frappe.db.rollback()
+		reason = f"UNEXPECTED_{type(err).__name__.upper()}"[:140]
+		if event and str(event.get("name") or "").startswith("forward-"):
+			state = "blocked" if attempts >= MAX_EVENT_ATTEMPTS else "failed"
+			try:
+				_finish_forward_event(event, state, reason, attempts, job_id)
+			except Exception:
+				_safe_log("EVENT_TERMINAL_WRITE_FAILED", server=event.get("server", ""), order_id=event.get("order_id", ""))
+		_safe_log(reason, server=(event or {}).get("server", ""), order_id=(event or {}).get("order_id", ""))
+
+
+def _create_forward_events(control: Dict[str, Any], api, high_water_gmt: str) -> int:
+	cursor_modified_gmt = normalize_utc(control["forward_cursor_modified_gmt"], "cursor_modified")
+	cutoff_gmt = normalize_utc(control["forward_activation_cutoff_utc"], "activation_cutoff")
+	records = _fetch_forward_order_records(
+		api,
+		cutoff_gmt,
+		cursor_modified_gmt,
+		int(control.get("forward_cursor_order_id") or 0),
+		high_water_gmt,
+	)
+	cycle_id = "scan-" + hashlib.sha256(high_water_gmt.encode("utf-8")).hexdigest()[:20]
+	created = 0
+	for record in records:
+		created_gmt = normalize_utc(record["date_created_gmt"], "order_created")
+		modified_gmt = normalize_utc(record["date_modified_gmt"], "order_modified")
+		name = event_for_cycle(cycle_id, api.woocommerce_server, record["id"], modified_gmt)
+		if not frappe.db.exists(EVENT_DOCTYPE, name):
+			frappe.get_doc(
+				{
+					"doctype": EVENT_DOCTYPE,
+					"name": name,
+					"request_key": name,
+					"cycle_id": cycle_id,
+					"server": api.woocommerce_server,
+					"order_id": int(record["id"]),
+					"order_created_gmt": created_gmt,
+					"snapshot_modified_gmt": modified_gmt,
+					"state": "queued",
+					"attempts": 0,
+				}
+			).insert(ignore_permissions=True, ignore_if_duplicate=True)
+			created += 1
+
+	frappe.db.set_value(
+		"WooCommerce Integration Settings",
+		"WooCommerce Integration Settings",
+		{
+			"forward_cursor_modified_gmt": high_water_gmt,
+			"forward_cursor_order_id": 0,
+		},
+		update_modified=False,
+	)
+	frappe.db.commit()
+	return created
+
+
+def _retry_due(event: Dict[str, Any]) -> bool:
+	state = event.get("state")
+	attempts = int(event.get("attempts") or 0)
+	if state == "queued":
+		return True
+	if state not in {"failed", "started"}:
+		return False
+	if attempts >= MAX_EVENT_ATTEMPTS:
+		return False
+	delay = RETRY_DELAYS_SECONDS[min(max(attempts - 1, 0), len(RETRY_DELAYS_SECONDS) - 1)]
+	if state == "started":
+		delay = max(delay, 900)
+	return (now_datetime() - get_datetime(event.get("modified"))).total_seconds() >= delay
+
+
+def _dispatch_forward_events(control: Dict[str, Any]) -> int:
+	events = frappe.get_all(
+		EVENT_DOCTYPE,
+		filters={"state": ["in", ["queued", "failed", "started"]]},
+		fields=[
+			"name",
+			"state",
+			"attempts",
+			"job_id",
+			"server",
+			"order_id",
+			"order_created_gmt",
+			"snapshot_modified_gmt",
+			"modified",
+		],
+		order_by="modified asc",
+		limit_page_length=MAX_FORWARD_ORDERS_PER_CYCLE,
+	)
+	enqueued = 0
+	for event in events:
+		if not _event_is_current_release(event, control) or not _retry_due(event):
+			continue
+		attempts = int(event.get("attempts") or 0)
+		if attempts >= MAX_EVENT_ATTEMPTS:
+			mark_cycle_event(event["name"], "blocked", reason="RETRY_LIMIT_REACHED", commit=True)
+			continue
+		target_attempt = attempts + 1
+		job_id = f"woocommerce-forward:{event['name']}:attempt-{target_attempt}"
+		if (event.get("job_id") and is_job_enqueued(event["job_id"])) or is_job_enqueued(job_id):
+			continue
+		mark_cycle_event(event["name"], "queued", job_id=job_id, commit=True)
+		try:
+			frappe.enqueue(
+				process_forward_event,
+				queue="long",
+				timeout=600,
+				job_id=job_id,
+				forward_event_key=event["name"],
+				expected_attempt=target_attempt,
+				forward_job_id=job_id,
+			)
+			enqueued += 1
+		except Exception:
+			mark_cycle_event(
+				event["name"],
+				"failed",
+				reason="FORWARD_CHILD_ENQUEUE_FAILED",
+				job_id=job_id,
+				commit=True,
+			)
+			_safe_log("FORWARD_CHILD_ENQUEUE_FAILED", server=event.get("server", ""), order_id=event.get("order_id", ""))
+	return enqueued
+
+
+def sync_woocommerce_orders_forward_only():
+	"""Discover post-cutoff changes and dispatch durable events independently."""
+	discovered = 0
+	enqueued = 0
+	try:
+		with order_lock("__forward_cursor__", 0):
+			control = read_control()
+			high_water = verified_utc_now().replace(microsecond=0) - timedelta(seconds=5)
+			high_water_gmt = format_utc(high_water)
+			if normalize_utc(high_water_gmt, "high_water") <= normalize_utc(
+				control["forward_cursor_modified_gmt"], "cursor_modified"
+			):
+				return _dispatch_forward_events(control)
+			api = _forward_order_api()
+			discovered = _create_forward_events(control, api, high_water_gmt)
+	except ForwardSyncNoop as err:
+		_safe_log(err.reason)
+	except ForwardSyncError as err:
+		_safe_log(err.reason)
+	except Exception as err:
+		frappe.db.rollback()
+		_safe_log(f"FORWARD_DISCOVERY_{type(err).__name__.upper()}"[:140])
+
+	try:
+		control = read_control()
+		enqueued = _dispatch_forward_events(control)
+	except ForwardSyncError as err:
+		_safe_log(err.reason)
+	except Exception as err:
+		frappe.db.rollback()
+		_safe_log(f"FORWARD_DISPATCH_{type(err).__name__.upper()}"[:140])
+	return discovered + enqueued
 
 
 class SynchroniseSalesOrder(SynchroniseWooCommerce):
@@ -129,17 +620,147 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		self.woocommerce_order = woocommerce_order
 		self.settings = frappe.get_cached_doc("WooCommerce Integration Settings")
 
-	def run(self):
+	def run(
+		self,
+		forward_event_key: Optional[str] = None,
+		forward_cycle_id: Optional[str] = None,
+		forward_job_id: Optional[str] = None,
+		forward_snapshot_created_gmt: Optional[str] = None,
+		forward_snapshot_modified_gmt: Optional[str] = None,
+		forward_enqueued_at_utc: Optional[str] = None,
+	):
 		"""
 		Run synchronisation
 		"""
 		try:
-			self.get_corresponding_sales_order_or_woocommerce_order()
-			self.sync_wc_order_with_erpnext_order()
+			with forward_job_context():
+				control = read_control(require_active=False)
+				if control.get("forward_sync_state") == CONTROL_STATE_ACTIVE and not forward_event_key:
+					if not forward_enqueued_at_utc:
+						raise ForwardSyncNoop("LEGACY_ORDER_JOB_FORBIDDEN")
+					if normalize_utc(forward_enqueued_at_utc, "forward_enqueued") <= normalize_utc(
+						control["forward_activation_cutoff_utc"], "activation_cutoff"
+					):
+						raise ForwardSyncNoop("PRE_CUTOFF_JOB_NOOP")
+
+				if forward_event_key:
+					existing = frappe.db.get_value(
+						EVENT_DOCTYPE, forward_event_key, ["attempts", "state"], as_dict=True
+					)
+					attempts = int(existing.get("attempts") or 0) + 1 if existing else 1
+					mark_cycle_event(
+						forward_event_key,
+						"started",
+						attempts=attempts,
+						job_id=forward_job_id or "",
+						cycle_id=forward_cycle_id or "",
+						commit=True,
+					)
+
+				self.get_corresponding_sales_order_or_woocommerce_order()
+				if not self.woocommerce_order:
+					raise ForwardSyncNoop("ORDER_NOT_RESOLVED")
+				guard_job_order(self.woocommerce_order)
+				self._verify_current_order_snapshot(
+					forward_snapshot_created_gmt,
+					forward_snapshot_modified_gmt,
+				)
+				self.sync_wc_order_with_erpnext_order()
+
+			if forward_event_key:
+				mark_cycle_event(
+					forward_event_key,
+					"acknowledged",
+					attempts=attempts,
+					job_id=forward_job_id or "",
+					cycle_id=forward_cycle_id or "",
+					commit=True,
+				)
+		except ForwardSyncNoop as err:
+			if forward_event_key:
+				mark_cycle_event(
+					forward_event_key,
+					"skipped",
+					reason=err.reason,
+					attempts=attempts if "attempts" in locals() else 0,
+					job_id=forward_job_id or "",
+					cycle_id=forward_cycle_id or "",
+					commit=True,
+				)
+			_safe_log(err.reason)
+			return
+		except ForwardSyncError as err:
+			if forward_event_key:
+				frappe.db.rollback()
+				current_attempts = attempts if "attempts" in locals() else 1
+				if err.reason in {"CYCLE_SNAPSHOT_STALE", "STALE_ORDER_SNAPSHOT", "ORDER_CREATION_VERSION_CHANGED"}:
+					state = "skipped"
+				else:
+					state = "blocked" if current_attempts >= MAX_EVENT_ATTEMPTS else "failed"
+				mark_cycle_event(
+					forward_event_key,
+					state,
+					reason=err.reason,
+					attempts=current_attempts,
+					job_id=forward_job_id or "",
+					cycle_id=forward_cycle_id or "",
+					commit=True,
+				)
+			_safe_log(err.reason)
+			return
 		except Exception as err:
-			error_message = f"{frappe.get_traceback()}\n\nSales Order Data: \n{str(self.sales_order.as_dict()) if self.sales_order else ''}\n\nWC Product Data \n{str(self.woocommerce_order.as_dict()) if self.woocommerce_order else ''})"
-			frappe.log_error("WooCommerce Error", error_message)
-			raise err
+			if forward_event_key:
+				frappe.db.rollback()
+				current_attempts = attempts if "attempts" in locals() else 1
+				state = "blocked" if current_attempts >= MAX_EVENT_ATTEMPTS else "failed"
+				mark_cycle_event(
+					forward_event_key,
+					state,
+					reason=type(err).__name__,
+					attempts=current_attempts,
+					job_id=forward_job_id or "",
+					cycle_id=forward_cycle_id or "",
+					commit=True,
+				)
+				_safe_log(type(err).__name__)
+				return
+			raise
+
+	def _verify_current_order_snapshot(
+		self,
+		forward_snapshot_created_gmt: Optional[str] = None,
+		forward_snapshot_modified_gmt: Optional[str] = None,
+	):
+		if not self.woocommerce_order.current_wc_api:
+			self.woocommerce_order.init_api()
+		server_domain, order_id = self.woocommerce_order.name.split("~", 1)
+		api = next(
+			(api for api in self.woocommerce_order.wc_api_list if server_domain in api.woocommerce_server_url),
+			None,
+		)
+		if not api:
+			raise ForwardSyncBlocked("ORDER_SERVER_NOT_FOUND")
+		from woocommerce_fusion.tasks.forward_sync import ensure_current_order
+
+		snapshot = {
+			"date_created_gmt": forward_snapshot_created_gmt or self.woocommerce_order.date_created_gmt,
+			"date_modified_gmt": forward_snapshot_modified_gmt or self.woocommerce_order.date_modified_gmt,
+		}
+		if forward_snapshot_created_gmt and normalize_utc(
+			self.woocommerce_order.date_created_gmt, "loaded_created"
+		) != normalize_utc(forward_snapshot_created_gmt, "cycle_created"):
+			raise ForwardSyncBlocked("CYCLE_SNAPSHOT_STALE")
+		if forward_snapshot_modified_gmt and normalize_utc(
+			self.woocommerce_order.date_modified_gmt, "loaded_modified"
+		) != normalize_utc(forward_snapshot_modified_gmt, "cycle_modified"):
+			raise ForwardSyncBlocked("CYCLE_SNAPSHOT_STALE")
+
+		ensure_current_order(
+			api.api,
+			server_domain,
+			int(order_id),
+			snapshot=snapshot,
+		)
 
 	def get_corresponding_sales_order_or_woocommerce_order(self):
 		"""
@@ -367,15 +988,18 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		"""
 		wc_order_dirty = False
 
-		# Update the woocommerce_status field if necessary
-		sales_order_wc_status = (
-			WC_ORDER_STATUS_MAPPING[sales_order.woocommerce_status]
-			if sales_order.woocommerce_status
-			else None
-		)
-		if sales_order_wc_status != wc_order.status:
-			wc_order.status = sales_order_wc_status
-			wc_order_dirty = True
+		# Routine polling must not mirror an ERPNext snapshot's order status back
+		# to WooCommerce.  Explicit status events use the guarded API path and
+		# carry a current GMT version plus a business-event flag.
+		if self.woocommerce_order.flags.get("forward_status_event"):
+			sales_order_wc_status = (
+				WC_ORDER_STATUS_MAPPING[sales_order.woocommerce_status]
+				if sales_order.woocommerce_status
+				else None
+			)
+			if sales_order_wc_status != wc_order.status:
+				wc_order.status = sales_order_wc_status
+				wc_order_dirty = True
 
 		# Get the Item WooCommerce ID's
 		for so_item in sales_order.items:
@@ -697,6 +1321,23 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 
 				found_item = frappe.get_doc("Item", item_codes[0].parent) if item_codes else None
 
+			if not found_item:
+				frappe.throw(
+					_("No enabled ERPNext Item is linked to WooCommerce item {0}").format(woocomm_item_id)
+				)
+
+			stock_uom = found_item.stock_uom
+			order_uom = wc_server.uom or stock_uom
+			conversion_factor = 1.0
+			if order_uom != stock_uom:
+				conversion_factor = (
+					get_conversion_factor(found_item.name, order_uom).get("conversion_factor") or 0
+				)
+				if not conversion_factor:
+					frappe.throw(
+						_("No valid UOM conversion exists for item {0}").format(found_item.name)
+					)
+
 			rate = item.get("price")
 			# If we are applying a Sales Taxes and Charges Template (as opposed to Actual Tax), then we need to
 			# determine if the item price should include tax or not
@@ -714,6 +1355,9 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 				"delivery_date": new_sales_order.delivery_date,
 				"qty": item.get("quantity"),
 				"rate": rate,
+				"uom": order_uom,
+				"stock_uom": stock_uom,
+				"conversion_factor": conversion_factor,
 				"warehouse": wc_server.warehouse,
 				"discount_percentage": 100 if item.get("price") == 0 else 0,
 			}

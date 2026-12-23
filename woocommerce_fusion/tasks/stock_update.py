@@ -129,16 +129,11 @@ def update_stock_levels_on_woocommerce_site(item_code):
 						endpoint = f"products/{woocommerce_id}"
 					response = wc_api.put(endpoint=endpoint, data=data_to_post)
 				except Exception as err:
-					error_message = f"{frappe.get_traceback()}\n\nData in PUT request: \n{str(data_to_post)}"
+					error_message = f"operation=stock_update endpoint_type=product exception={type(err).__name__}"
 					frappe.log_error("WooCommerce Error", error_message)
 					raise err
 				if response.status_code != 200:
-					error_message = f"Status Code not 200\n\nData in PUT request: \n{str(data_to_post)}"
-					error_message += (
-						f"\n\nResponse: \n{response.status_code}\nResponse Text: {response.text}\nRequest URL: {response.request.url}\nRequest Body: {response.request.body}"
-						if response is not None
-						else ""
-					)
+					error_message = f"operation=stock_update endpoint_type=product response_status={response.status_code}"
 					frappe.log_error("WooCommerce Error", error_message)
 					raise ValueError(error_message)
 

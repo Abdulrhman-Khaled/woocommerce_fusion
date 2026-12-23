@@ -128,7 +128,8 @@ doc_events = {
 		"on_update": "woocommerce_fusion.tasks.sync_item_prices.update_item_price_for_woocommerce_item_from_hook"
 	},
 	"Sales Order": {
-		"on_submit": "woocommerce_fusion.tasks.sync_sales_orders.run_sales_order_sync_from_hook"
+		"on_submit": "woocommerce_fusion.tasks.sync_sales_orders.run_sales_order_sync_from_hook",
+        #"after_insert": "darmeat.overrides.sales_order.after_insert",
 	},
 	"Item": {
 		"on_update": "woocommerce_fusion.tasks.sync_items.run_item_sync_from_hook",
@@ -151,8 +152,8 @@ scheduler_events = {
 	# 	"woocommerce_fusion.tasks.sync_items.sync_woocommerce_products_modified_since",
 	# ],
 	"cron": {
-		"*/5 * * * *": [
-			"woocommerce_fusion.tasks.sync_sales_orders.sync_woocommerce_orders_modified_since",
+	"*/5 * * * *": [
+			"woocommerce_fusion.tasks.sync_sales_orders.sync_woocommerce_orders_forward_only",
 			"woocommerce_fusion.tasks.sync_items.sync_woocommerce_products_modified_since",
 		]
 	},

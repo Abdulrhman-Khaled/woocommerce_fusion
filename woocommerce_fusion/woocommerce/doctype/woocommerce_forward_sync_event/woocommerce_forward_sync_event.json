@@ -1,0 +1,138 @@
+{
+ "actions": [],
+ "autoname": "field:request_key",
+ "creation": "2026-08-22 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "request_key",
+  "cycle_id",
+  "server",
+  "order_id",
+  "order_created_gmt",
+  "snapshot_modified_gmt",
+  "state",
+  "attempts",
+  "job_id",
+  "correlation_id",
+  "payload_hash",
+  "reason_code",
+  "http_status",
+  "response_modified_gmt"
+ ],
+ "fields": [
+  {
+   "fieldname": "request_key",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Request Key",
+   "read_only": 1,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "cycle_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Cycle ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "server",
+   "fieldtype": "Data",
+   "label": "WooCommerce Server",
+   "read_only": 1
+  },
+  {
+   "fieldname": "order_id",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Order ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "order_created_gmt",
+   "fieldtype": "Data",
+   "label": "Order Created GMT",
+   "read_only": 1
+  },
+  {
+   "fieldname": "snapshot_modified_gmt",
+   "fieldtype": "Data",
+   "label": "Snapshot Modified GMT",
+   "read_only": 1
+  },
+  {
+   "fieldname": "state",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "State",
+   "options": "queued\nstarted\nprepared\nacknowledged\nskipped\nfailed\nambiguous\nblocked",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "attempts",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Attempts",
+   "read_only": 1
+  },
+  {
+   "fieldname": "job_id",
+   "fieldtype": "Data",
+   "label": "Job ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "correlation_id",
+   "fieldtype": "Data",
+   "label": "Correlation ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "payload_hash",
+   "fieldtype": "Data",
+   "label": "Payload Hash",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reason_code",
+   "fieldtype": "Data",
+   "label": "Reason Code",
+   "read_only": 1
+  },
+  {
+   "fieldname": "http_status",
+   "fieldtype": "Int",
+   "label": "HTTP Status",
+   "read_only": 1
+  },
+  {
+   "fieldname": "response_modified_gmt",
+   "fieldtype": "Data",
+   "label": "Response Modified GMT",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "issingle": 0,
+ "links": [],
+ "modified": "2026-08-22 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "WooCommerce",
+ "name": "WooCommerce Forward Sync Event",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC"
+}
+

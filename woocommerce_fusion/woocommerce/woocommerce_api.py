@@ -362,6 +362,45 @@ class WooCommerceResource(Document):
 			if self.parent_id and self.child_resource
 			else f"{self.resource}/{id}"
 		)
+		if self.resource == "orders" and not self.parent_id and not self.child_resource:
+			from woocommerce_fusion.tasks.forward_sync import (
+				ForwardSyncNoop,
+				guarded_order_put,
+			)
+
+			snapshot = {}
+			if self._doc_before_save:
+				snapshot = {
+					"date_created_gmt": self._doc_before_save.get("date_created_gmt"),
+					"date_modified_gmt": self._doc_before_save.get("date_modified_gmt"),
+				}
+			try:
+				response = guarded_order_put(
+					self.current_wc_api.api,
+					wc_server_domain,
+					id,
+					record,
+					snapshot=snapshot,
+					allow_status=bool(self.flags.get("forward_status_event")),
+					business_event=self.flags.get("forward_business_event", ""),
+				)
+			except ForwardSyncNoop as err:
+				if err.reason == "NO_SAFE_ORDER_FIELDS" and "shipment_trackings" in record:
+					self.after_db_update()
+				return
+
+			if isinstance(response, dict):
+				self.woocommerce_date_modified = response.get("date_modified_gmt") or response.get(
+					"date_modified"
+				)
+				self.date_modified_gmt = response.get("date_modified_gmt") or self.date_modified_gmt
+			else:
+				response_data = response.json()
+				self.woocommerce_date_modified = response_data.get("date_modified")
+				self.date_modified_gmt = response_data.get("date_modified_gmt") or self.date_modified_gmt
+			self.after_db_update()
+			return
+
 		try:
 			response = self.current_wc_api.api.put(endpoint, data=record)
 		except Exception as err:
@@ -570,16 +609,24 @@ def get_wc_parameters_from_filters(filters):
 
 def log_and_raise_error(exception=None, error_text=None, response=None):
 	"""
-	Create an "Error Log" and raise error
+	Create an "Error Log" with bounded metadata and raise an error.
+
+	Never persist a WooCommerce response body, request body, URL query string,
+	credentials, customer data, or payment data in an ERPNext Error Log.
 	"""
-	error_message = frappe.get_traceback() if exception else ""
-	error_message += f"\n{error_text}" if error_text else ""
-	error_message += (
-		f"\nResponse Code: {response.status_code}\nResponse Text: {response.text}\nRequest URL: {response.request.url}\nRequest Body: {response.request.body}"
-		if response is not None
-		else ""
+	from woocommerce_fusion.tasks.forward_sync import normalize_request_metadata
+
+	metadata = normalize_request_metadata(
+		getattr(getattr(response, "request", None), "url", "") if response is not None else "",
+		getattr(getattr(response, "request", None), "method", "") if response is not None else "",
+		None,
+		response,
 	)
-	log = frappe.log_error("WooCommerce Error", error_message)
+	error_message = f"reason={error_text or 'woocommerce_request_failed'}"
+	if exception:
+		error_message += f" exception={type(exception).__name__}"
+	error_message += f" metadata={json.dumps(metadata, sort_keys=True, default=str)}"
+	log = frappe.log_error(message=error_message, title="WooCommerce Error")
 	log_link = frappe.utils.get_link_to_form("Error Log", log.name)
 	frappe.throw(
 		msg=_("Something went wrong while connecting to WooCommerce. See Error Log {0}").format(

@@ -7,7 +7,15 @@
  "field_order": [
   "wc_last_sync_date",
   "wc_last_sync_date_items",
-  "minimum_creation_date"
+  "minimum_creation_date",
+  "forward_sync_state",
+  "forward_activation_cutoff_utc",
+  "forward_release_id",
+  "forward_cursor_modified_gmt",
+  "forward_cursor_order_id",
+  "forward_pending_cycle_id",
+  "forward_pending_high_water_modified_gmt",
+  "forward_pending_high_water_order_id"
  ],
  "fields": [
   {
@@ -29,6 +37,58 @@
    "in_list_view": 1,
    "label": "Last Items Syncronisation Date",
    "reqd": 1
+  },
+  {
+   "default": "Disabled",
+   "fieldname": "forward_sync_state",
+   "fieldtype": "Select",
+   "label": "Forward Sync State",
+   "options": "Disabled\nArmed\nActive\nBlocked",
+   "read_only": 1
+  },
+  {
+   "fieldname": "forward_activation_cutoff_utc",
+   "fieldtype": "Data",
+   "label": "Forward Activation Cutoff UTC",
+   "read_only": 1
+  },
+  {
+   "fieldname": "forward_release_id",
+   "fieldtype": "Data",
+   "label": "Forward Release ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "forward_cursor_modified_gmt",
+   "fieldtype": "Data",
+   "label": "Forward Cursor Modified GMT",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "forward_cursor_order_id",
+   "fieldtype": "Int",
+   "label": "Forward Cursor Order ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "forward_pending_cycle_id",
+   "fieldtype": "Data",
+   "label": "Forward Pending Cycle ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "forward_pending_high_water_modified_gmt",
+   "fieldtype": "Data",
+   "label": "Forward Pending High Water Modified GMT",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "forward_pending_high_water_order_id",
+   "fieldtype": "Int",
+   "label": "Forward Pending High Water Order ID",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 1,
