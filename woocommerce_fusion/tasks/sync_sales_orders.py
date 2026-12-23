@@ -36,6 +36,12 @@ from woocommerce_fusion.tasks.forward_sync import (
 	read_control,
 	verified_utc_now,
 )
+from woocommerce_fusion.tasks.sku_utils import (
+	get_erpnext_item_by_sku,
+	is_sku_based_sync_enabled,
+	link_woocommerce_product_to_item,
+	normalize_sku,
+)
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
 from woocommerce_fusion.tasks.sync_items import run_item_sync
 from woocommerce_fusion.woocommerce.doctype.woocommerce_order.woocommerce_order import (
@@ -1019,11 +1025,25 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 				sales_order_items_changed = True
 			# Check if any line item properties changed
 			else:
+				sku_mode = is_sku_based_sync_enabled()
 				for i, so_item in enumerate(sales_order.items):
-					if not so_item.woocommerce_id:
-						break
-					elif (
-						int(so_item.woocommerce_id) != line_items[i]["product_id"]
+					same_product = False
+					if sku_mode:
+						line_sku = normalize_sku(line_items[i].get("sku"))
+						so_sku = normalize_sku(so_item.item_code)
+						if line_sku and so_sku and line_sku == so_sku:
+							same_product = True
+						elif so_item.woocommerce_id and int(so_item.woocommerce_id) == line_items[i].get("product_id"):
+							same_product = True
+						elif not so_item.woocommerce_id:
+							break
+					else:
+						if not so_item.woocommerce_id:
+							break
+						same_product = int(so_item.woocommerce_id) == line_items[i]["product_id"]
+
+					if (
+						not same_product
 						or so_item.qty != line_items[i]["quantity"]
 						or so_item.rate != get_tax_inc_price_for_woocommerce_line_item(line_items[i])
 					):
@@ -1031,16 +1051,30 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 						break
 
 			if sales_order_items_changed:
+				sku_mode = is_sku_based_sync_enabled()
 				# Build the correct lines
-				new_line_items = [
-					{
-						"product_id": so_item.woocommerce_id,
+				new_line_items = []
+				for i, so_item in enumerate(sales_order.items):
+					existing_line = line_items[i] if i < len(line_items) else None
+					product_id = so_item.woocommerce_id
+					variation_id = None
+					if (
+						sku_mode
+						and existing_line
+						and normalize_sku(existing_line.get("sku"))
+						and normalize_sku(existing_line.get("sku")) == normalize_sku(so_item.item_code)
+					):
+						product_id = existing_line.get("product_id") or product_id
+						variation_id = existing_line.get("variation_id")
+					line_payload = {
+						"product_id": product_id,
 						"quantity": so_item.qty,
 						"price": so_item.rate,
-						"meta_data": line_items[i].get("meta_data", []) if i < len(line_items) else [],
+						"meta_data": existing_line.get("meta_data", []) if existing_line else [],
 					}
-					for i, so_item in enumerate(sales_order.items)
-				]
+					if variation_id:
+						line_payload["variation_id"] = variation_id
+					new_line_items.append(line_payload)
 				# Process Order Item Line Field Mappings
 				for i, line_item in enumerate(new_line_items):
 					self.set_wc_order_line_items_mapped_fields(line_item, sales_order.items[i])
@@ -1278,8 +1312,18 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		"""
 		Searching for items linked to multiple WooCommerce sites
 		"""
+		sku_mode = is_sku_based_sync_enabled()
 		for item_data in items_list:
 			item_woo_com_id = cstr(item_data.get("variation_id") or item_data.get("product_id"))
+
+			if sku_mode:
+				sku = normalize_sku(item_data.get("sku"))
+				if sku:
+					existing_item = get_erpnext_item_by_sku(sku, include_disabled=True)
+					if existing_item:
+						if item_woo_com_id and item_woo_com_id != "0":
+							link_woocommerce_product_to_item(existing_item, woocommerce_site, item_woo_com_id)
+						continue
 
 			# Deleted items will have a "0" for variation_id/product_id
 			if item_woo_com_id != "0":
@@ -1297,34 +1341,76 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		if not wc_server.warehouse:
 			frappe.throw(_("Please set Warehouse in WooCommerce Server"))
 
+		sku_mode = is_sku_based_sync_enabled()
+
 		for item in json.loads(wc_order.line_items):
 			woocomm_item_id = item.get("variation_id") or item.get("product_id")
 
-			# Deleted items will have a "0" for variation_id/product_id
-			if woocomm_item_id == 0:
-				found_item = create_placeholder_item(new_sales_order)
-			else:
-				iws = frappe.qb.DocType("Item WooCommerce Server")
-				itm = frappe.qb.DocType("Item")
-				item_codes = (
-					frappe.qb.from_(iws)
-					.join(itm)
-					.on(iws.parent == itm.name)
-					.where(
-						(iws.woocommerce_id == cstr(woocomm_item_id))
-						& (iws.woocommerce_server == new_sales_order.woocommerce_server)
-						& (itm.disabled == 0)
+			if sku_mode:
+				sku = normalize_sku(item.get("sku"))
+				found_item = None
+				if sku:
+					found_item = get_erpnext_item_by_sku(sku, include_disabled=False)
+					if not found_item and frappe.db.exists(
+						"Item", {"item_code": sku, "disabled": 1}
+					):
+						frappe.throw(
+							_("Item {0} matches WooCommerce SKU {0} but is disabled in ERPNext").format(
+								sku
+							)
+						)
+				if not found_item:
+					if woocomm_item_id == 0:
+						found_item = create_placeholder_item(new_sales_order)
+					elif not sku:
+						iws = frappe.qb.DocType("Item WooCommerce Server")
+						itm = frappe.qb.DocType("Item")
+						item_codes = (
+							frappe.qb.from_(iws)
+							.join(itm)
+							.on(iws.parent == itm.name)
+							.where(
+								(iws.woocommerce_id == cstr(woocomm_item_id))
+								& (iws.woocommerce_server == new_sales_order.woocommerce_server)
+								& (itm.disabled == 0)
+							)
+							.select(iws.parent)
+							.limit(1)
+						).run(as_dict=True)
+						found_item = frappe.get_doc("Item", item_codes[0].parent) if item_codes else None
+
+				if not found_item:
+					frappe.throw(
+						_("No enabled ERPNext Item found for WooCommerce SKU {0} (product ID {1})").format(
+							sku or "(blank)", woocomm_item_id
+						)
 					)
-					.select(iws.parent)
-					.limit(1)
-				).run(as_dict=True)
+			else:
+				# Deleted items will have a "0" for variation_id/product_id
+				if woocomm_item_id == 0:
+					found_item = create_placeholder_item(new_sales_order)
+				else:
+					iws = frappe.qb.DocType("Item WooCommerce Server")
+					itm = frappe.qb.DocType("Item")
+					item_codes = (
+						frappe.qb.from_(iws)
+						.join(itm)
+						.on(iws.parent == itm.name)
+						.where(
+							(iws.woocommerce_id == cstr(woocomm_item_id))
+							& (iws.woocommerce_server == new_sales_order.woocommerce_server)
+							& (itm.disabled == 0)
+						)
+						.select(iws.parent)
+						.limit(1)
+					).run(as_dict=True)
 
-				found_item = frappe.get_doc("Item", item_codes[0].parent) if item_codes else None
+					found_item = frappe.get_doc("Item", item_codes[0].parent) if item_codes else None
 
-			if not found_item:
-				frappe.throw(
-					_("No enabled ERPNext Item is linked to WooCommerce item {0}").format(woocomm_item_id)
-				)
+				if not found_item:
+					frappe.throw(
+						_("No enabled ERPNext Item is linked to WooCommerce item {0}").format(woocomm_item_id)
+					)
 
 			stock_uom = found_item.stock_uom
 			order_uom = wc_server.uom or stock_uom

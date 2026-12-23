@@ -6,7 +6,17 @@ from erpnext.stock.doctype.item_price.item_price import ItemPrice
 from frappe import qb
 from frappe.query_builder import Criterion
 
+from woocommerce_fusion.tasks.sku_utils import (
+	build_wc_product_endpoint,
+	fetch_all_wc_products_indexed_by_sku,
+	fetch_wc_product_by_id,
+	get_wc_product_targets_for_item,
+	is_item_sync_disabled_for_server,
+	is_sku_based_sync_enabled,
+	normalize_sku,
+)
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
+from woocommerce_fusion.tasks.utils import APIWithRequestLogging
 from woocommerce_fusion.woocommerce.doctype.woocommerce_server.woocommerce_server import (
 	WooCommerceServer,
 )
@@ -79,6 +89,26 @@ class SynchroniseItemPrice(SynchroniseWooCommerce):
 			and self.wc_server.enable_price_list_sync
 			and self.wc_server.price_list
 		):
+			if is_sku_based_sync_enabled():
+				ip = qb.DocType("Item Price")
+				item = qb.DocType("Item")
+				and_conditions = [
+					ip.price_list == self.wc_server.price_list,
+					item.disabled == 0,
+				]
+				if self.item_code:
+					and_conditions.append(ip.item_code == self.item_code)
+
+				self.item_price_list = (
+					qb.from_(ip)
+					.inner_join(item)
+					.on(item.name == ip.item_code)
+					.select(ip.name, ip.item_code, ip.price_list_rate)
+					.where(Criterion.all(and_conditions))
+					.run(as_dict=True)
+				)
+				return
+
 			ip = qb.DocType("Item Price")
 			iwc = qb.DocType("Item WooCommerce Server")
 			item = qb.DocType("Item")
@@ -106,6 +136,73 @@ class SynchroniseItemPrice(SynchroniseWooCommerce):
 		"""
 		Synchronise Item Prices with WooCommerce Products
 		"""
+		if is_sku_based_sync_enabled():
+			if not self.item_price_list:
+				return
+
+			verify_ssl = not frappe._dev_server
+			wc_api = APIWithRequestLogging(
+				url=self.wc_server.woocommerce_server_url,
+				consumer_key=self.wc_server.api_consumer_key,
+				consumer_secret=self.wc_server.api_consumer_secret,
+				version="wc/v3",
+				timeout=40,
+				verify_ssl=verify_ssl,
+			)
+			sku_index = None if self.item_code else fetch_all_wc_products_indexed_by_sku(wc_api)
+
+			for item_price in self.item_price_list:
+				item = frappe.get_doc("Item", item_price.item_code)
+				if is_item_sync_disabled_for_server(item, self.wc_server.name):
+					continue
+
+				if sku_index is not None:
+					targets = sku_index.get(normalize_sku(item.item_code), [])
+				else:
+					targets = get_wc_product_targets_for_item(self.wc_server, wc_api, item)
+
+				if not targets:
+					continue
+
+				price_list_rate = (
+					self.item_price_doc.price_list_rate
+					if self.item_price_doc and self.item_price_doc.price_list == self.wc_server.price_list
+					else item_price.price_list_rate
+				)
+
+				for target in targets:
+					endpoint = build_wc_product_endpoint(target["id"], target["parent_id"])
+					try:
+						product = target.get("product")
+						if product is None:
+							product = fetch_wc_product_by_id(wc_api, target["id"])
+						if product is None:
+							continue
+
+						raw_regular_price = product.get("regular_price")
+						if not raw_regular_price:
+							wc_regular_price = 0.0
+						else:
+							wc_regular_price = float(raw_regular_price)
+
+						if wc_regular_price != float(price_list_rate):
+							response = wc_api.put(
+								endpoint=endpoint,
+								data={"regular_price": str(price_list_rate)},
+							)
+							if response.status_code != 200:
+								frappe.log_error(
+									"WooCommerce Error: Price List Sync",
+									f"operation=price_sync endpoint_type=product response_status={response.status_code}",
+								)
+							sleep(self.wc_server.price_list_delay_per_item)
+					except Exception as err:
+						frappe.log_error(
+							"WooCommerce Error: Price List Sync",
+							f"operation=price_sync endpoint_type=product exception={type(err).__name__}",
+						)
+			return
+
 		for item_price in self.item_price_list:
 			# Get the WooCommerce Product doc
 			wc_product_name = generate_woocommerce_record_name_from_domain_and_id(

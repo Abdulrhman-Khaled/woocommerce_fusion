@@ -11,7 +11,17 @@ from frappe.utils import get_datetime, now
 from jsonpath_ng.ext import parse
 
 from woocommerce_fusion.exceptions import SyncDisabledError
+from woocommerce_fusion.tasks.sku_utils import (
+	extract_translation_ids,
+	fetch_wc_product_by_id,
+	fetch_wc_products_by_sku,
+	get_erpnext_item_by_sku,
+	is_sku_based_sync_enabled,
+	link_woocommerce_product_to_item,
+	normalize_sku,
+)
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
+from woocommerce_fusion.tasks.utils import APIWithRequestLogging
 from woocommerce_fusion.woocommerce.doctype.woocommerce_product.woocommerce_product import (
 	WooCommerceProduct,
 )
@@ -208,6 +218,21 @@ class SynchroniseItem(SynchroniseWooCommerce):
 		):
 			raise ValueError("Both woocommerce_server and woocommerce_id required")
 
+		if is_sku_based_sync_enabled():
+			sku = normalize_sku(getattr(self.woocommerce_product, "sku", None))
+			found_item = get_erpnext_item_by_sku(sku, include_disabled=True)
+			if found_item:
+				row_idx = link_woocommerce_product_to_item(
+					found_item,
+					self.woocommerce_product.woocommerce_server,
+					self.woocommerce_product.woocommerce_id,
+				)
+				self.item = ERPNextItemToSync(
+					item=found_item,
+					item_woocommerce_server_idx=row_idx,
+				)
+			return
+
 		iws = frappe.qb.DocType("Item WooCommerce Server")
 		itm = frappe.qb.DocType("Item")
 
@@ -238,6 +263,75 @@ class SynchroniseItem(SynchroniseWooCommerce):
 		"""
 		Syncronise Item between ERPNext and WooCommerce
 		"""
+		if is_sku_based_sync_enabled():
+			if self.item and not self.woocommerce_product:
+				server_name = self.item.item_woocommerce_server.woocommerce_server
+				sku = normalize_sku(getattr(self.item.item, "item_code", None))
+				if sku and server_name:
+					wc_server = frappe.get_cached_doc("WooCommerce Server", server_name)
+					wc_api = APIWithRequestLogging(
+						url=wc_server.woocommerce_server_url,
+						consumer_key=wc_server.api_consumer_key,
+						consumer_secret=wc_server.api_consumer_secret,
+						version="wc/v3",
+						timeout=40,
+						verify_ssl=not frappe._dev_server,
+					)
+					existing_wc_products = fetch_wc_products_by_sku(wc_api, sku)
+					if existing_wc_products:
+						linked_ids = set()
+						for wc_prod in existing_wc_products:
+							pid = int(wc_prod["id"])
+							if pid not in linked_ids:
+								linked_ids.add(pid)
+								link_woocommerce_product_to_item(
+									self.item.item,
+									server_name,
+									pid,
+									sync_hash=wc_prod.get("date_modified"),
+								)
+							for trans_id in extract_translation_ids(wc_prod):
+								if trans_id in linked_ids:
+									continue
+								trans_prod = fetch_wc_product_by_id(wc_api, trans_id)
+								if trans_prod and normalize_sku(trans_prod.get("sku")) == sku:
+									linked_ids.add(trans_id)
+									link_woocommerce_product_to_item(
+										self.item.item,
+										server_name,
+										trans_id,
+										sync_hash=trans_prod.get("date_modified"),
+									)
+						return
+				# No existing WooCommerce product matches this SKU; safe to create
+				self.create_woocommerce_product(self.item)
+			elif self.woocommerce_product and not self.item:
+				if not normalize_sku(getattr(self.woocommerce_product, "sku", None)):
+					frappe.log_error(
+						title="WooCommerce Error",
+						message=(
+							f"operation=item_sync reason=missing_sku "
+							f"server={self.woocommerce_product.woocommerce_server} "
+							f"product_id={self.woocommerce_product.woocommerce_id}"
+						),
+					)
+					return
+				self.create_item(self.woocommerce_product)
+			elif self.item and self.woocommerce_product:
+				# SKU-based multilingual mode: never overwrite EN/AR item names, descriptions,
+				# or push text fields back to WooCommerce.
+				wc_server = frappe.get_cached_doc(
+					"WooCommerce Server", self.woocommerce_product.woocommerce_server
+				)
+				if wc_server.enable_image_sync and not self.item.item.image:
+					wc_product_images = json.loads(self.woocommerce_product.images or "[]")
+					if len(wc_product_images) > 0 and wc_product_images[0].get("src"):
+						self.item.item.image = wc_product_images[0]["src"]
+						self.item.item.flags.created_by_sync = True
+						self.item.item.save()
+				self.set_sync_hash()
+			return
+
 		if self.item and not self.woocommerce_product:
 			# create missing product in WooCommerce
 			self.create_woocommerce_product(self.item)
@@ -364,6 +458,8 @@ class SynchroniseItem(SynchroniseWooCommerce):
 			wc_product.woocommerce_server = item.item_woocommerce_server.woocommerce_server
 			wc_product.woocommerce_name = item.item.item_name
 			wc_product.regular_price = get_item_price_rate(item) or "0"
+			if is_sku_based_sync_enabled():
+				wc_product.sku = normalize_sku(item.item.item_code)
 
 			self.set_product_fields(wc_product, item)
 
@@ -382,25 +478,26 @@ class SynchroniseItem(SynchroniseWooCommerce):
 		"""
 		Create an ERPNext Item from the given WooCommerce Product
 		"""
+		sku_mode = is_sku_based_sync_enabled()
+		sku = normalize_sku(getattr(wc_product, "sku", None)) if sku_mode else None
+		if sku_mode and not sku:
+			frappe.log_error(
+				title="WooCommerce Error",
+				message=(
+					f"operation=item_sync reason=missing_sku "
+					f"server={wc_product.woocommerce_server} "
+					f"product_id={wc_product.woocommerce_id}"
+				),
+			)
+			return
+
 		wc_server = frappe.get_cached_doc("WooCommerce Server", wc_product.woocommerce_server)
 
 		# Create Item
 		item = frappe.new_doc("Item")
 
-		# Handle variants' attributes
-		if wc_product.type in ["variable", "variation"]:
-			self.create_or_update_item_attributes(wc_product)
-			wc_attributes = json.loads(wc_product.attributes)
-			for wc_attribute in wc_attributes:
-				row = item.append("attributes")
-				row.attribute = wc_attribute["name"]
-				if wc_product.type == "variation":
-					row.attribute_value = wc_attribute["option"]
-
 		# Handle variants
-		if wc_product.type == "variable":
-			item.has_variants = 1
-
+		parent_item = None
 		if wc_product.type == "variation":
 			# Check if parent exists
 			woocommerce_product_name = generate_woocommerce_record_name_from_domain_and_id(
@@ -409,13 +506,32 @@ class SynchroniseItem(SynchroniseWooCommerce):
 			parent_item, parent_wc_product = run_item_sync(
 				woocommerce_product_name=woocommerce_product_name
 			)
-			item.variant_of = parent_item.item_code
+			if parent_item or not sku_mode:
+				item.variant_of = parent_item.item_code
 
-		item.item_code = (
-			wc_product.sku
-			if wc_server.name_by == "Product SKU" and wc_product.sku
-			else str(wc_product.woocommerce_id)
-		)
+		# Handle variants' attributes (skip for SKU-mode orphan variations whose parent had no SKU)
+		if wc_product.type == "variable" or (
+			wc_product.type == "variation" and (parent_item or not sku_mode)
+		):
+			self.create_or_update_item_attributes(wc_product)
+			wc_attributes = json.loads(wc_product.attributes)
+			for wc_attribute in wc_attributes:
+				row = item.append("attributes")
+				row.attribute = wc_attribute["name"]
+				if wc_product.type == "variation":
+					row.attribute_value = wc_attribute["option"]
+
+		if wc_product.type == "variable":
+			item.has_variants = 1
+
+		if sku_mode:
+			item.item_code = sku
+		else:
+			item.item_code = (
+				wc_product.sku
+				if wc_server.name_by == "Product SKU" and wc_product.sku
+				else str(wc_product.woocommerce_id)
+			)
 		item.stock_uom = wc_server.uom or _("Nos")
 		item.item_group = wc_server.item_group
 		item.item_name = wc_product.woocommerce_name
@@ -433,7 +549,25 @@ class SynchroniseItem(SynchroniseWooCommerce):
 		modified, item = self.set_item_fields(item=item)
 		item.flags.created_by_sync = True
 
-		item.insert()
+		try:
+			item.insert()
+		except frappe.DuplicateEntryError:
+			if not sku_mode:
+				raise
+			existing_item = get_erpnext_item_by_sku(sku, include_disabled=True)
+			if not existing_item:
+				raise
+			row_idx = link_woocommerce_product_to_item(
+				existing_item,
+				wc_product.woocommerce_server,
+				wc_product.woocommerce_id,
+			)
+			self.item = ERPNextItemToSync(
+				item=existing_item,
+				item_woocommerce_server_idx=row_idx,
+			)
+			self.set_sync_hash()
+			return
 
 		self.item = ERPNextItemToSync(
 			item=item,
@@ -649,7 +783,7 @@ def get_item_price_rate(item: ERPNextItemToSync):
 	if wc_server.enable_price_list_sync:
 		item_prices = frappe.get_all(
 			"Item Price",
-			filters={"item_code": item.item.item_name, "price_list": wc_server.price_list},
+			filters={"item_code": item.item.item_code, "price_list": wc_server.price_list},
 			fields=["price_list_rate", "valid_upto"],
 		)
 		return next(
