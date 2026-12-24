@@ -26,7 +26,7 @@ class APIWithRequestLogging(API):
 				event["time_elapsed"] = result.elapsed.total_seconds() if result is not None else None
 				frappe.enqueue(
 					"woocommerce_fusion.tasks.utils.log_woocommerce_request",
-					event=event,
+					request_event=event,
 				)
 			return result
 		except Exception as e:
@@ -35,7 +35,7 @@ class APIWithRequestLogging(API):
 				event["error"] = type(e).__name__
 				frappe.enqueue(
 					"woocommerce_fusion.tasks.utils.log_woocommerce_request",
-					event=event,
+					request_event=event,
 				)
 			raise e
 
@@ -59,9 +59,9 @@ def is_woocommerce_request_logging_enabled(woocommerce_server_url: str) -> bool:
 	return enabled[0].enable_woocommerce_request_logs
 
 
-def log_woocommerce_request(event: dict):
+def log_woocommerce_request(request_event: dict = None, event: dict = None):
 	"""Persist only sanitized WooCommerce request metadata."""
-	event = event or {}
+	event = request_event or event or {}
 	response_status = event.get("response_status")
 	request_log = frappe.get_doc(
 		{
